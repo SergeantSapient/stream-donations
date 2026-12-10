@@ -241,6 +241,21 @@ class PublicYouTubeTests(unittest.TestCase):
         "videoDetails":{"videoId":"zzzzzzzzzzz","isUpcoming":true}
         """
         self.assertIsNone(live_video_from_channel_html(other_upcoming))
+        # The /live page can omit a canonical watch link and still show the broadcast.
+        shell = """
+        <link rel="canonical" href="undefined">
+        "watchEndpoint":{"videoId":"othervideo1"}
+        "twoColumnWatchNextResults"
+        "watchEndpoint":{"videoId":"abcdefghijk","params":"x"}
+        "videoPrimaryInfoRenderer":{"title":{"runs":[{"text":"Now"}]},"viewCount":{"videoViewCountRenderer":{"isLive":true}}}
+        "secondaryResults":{"watchEndpoint":{"videoId":"zzzzzzzzzzz"}}
+        """
+        self.assertEqual(live_video_from_channel_html(shell), "abcdefghijk")
+        self.assertIsNone(live_video_from_channel_html(shell.replace('"isLive":true', '"isLive":false')))
+        self.assertEqual(
+            live_video_from_channel_html(shell.replace('"isLive":true', '"isUpcoming":true')),
+            "abcdefghijk",
+        )
         self.assertEqual(
             youtube_channel_live_url("https://www.youtube.com/@SAMPLECHANNEL/streams"),
             "https://www.youtube.com/@SAMPLECHANNEL/live",

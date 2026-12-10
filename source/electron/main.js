@@ -1,11 +1,37 @@
 "use strict";
 
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, Notification, session, shell } = require("electron");
+const { app, BrowserWindow, Menu, MenuItem, dialog, ipcMain, nativeImage, Notification, session, shell } = require("electron");
 const { spawn } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+
+// Electron logs an ipc handler failure with console.error. A closed stderr
+// pipe throws EPIPE, and that throw is the dialog the user sees.
+function ignoreClosedPipe(stream) {
+  if (!stream || typeof stream.on !== "function") return;
+  stream.on("error", (error) => {
+    if (!error || error.code !== "EPIPE") throw error;
+  });
+}
+
+ignoreClosedPipe(process.stdout);
+ignoreClosedPipe(process.stderr);
+
+function keepConsoleOnClosedPipe(method) {
+  const original = console[method];
+  if (typeof original !== "function") return;
+  console[method] = function (...args) {
+    try {
+      return original.apply(console, args);
+    } catch (error) {
+      if (!error || error.code !== "EPIPE") throw error;
+    }
+  };
+}
+
+["log", "info", "warn", "error", "debug"].forEach(keepConsoleOnClosedPipe);
 
 const TOKEN = crypto.randomBytes(32).toString("hex");
 const PORT = process.env.STREAM_DONATIONS_PORT || "47321";
@@ -137,6 +163,7 @@ let mainWindow = null;
 let rumbleLoginWindow = null;
 let rumbleChatWindow = null;
 let rumbleChatTarget = "";
+const rumbleReadWindows = new Set();
 
 function rumbleWebPreferences() {
   return {
@@ -246,7 +273,15 @@ function openRumbleChat(url) {
   return "opened";
 }
 
+function closeRumbleReadWindows() {
+  rumbleReadWindows.forEach((rumbleWindow) => {
+    if (rumbleWindow && !rumbleWindow.isDestroyed()) rumbleWindow.destroy();
+  });
+  rumbleReadWindows.clear();
+}
+
 function closeRumbleWindows() {
+  closeRumbleReadWindows();
   [rumbleLoginWindow, rumbleChatWindow].forEach((rumbleWindow) => {
     if (rumbleWindow && !rumbleWindow.isDestroyed()) rumbleWindow.close();
   });
@@ -778,15 +813,317 @@ function sendRumbleChat(text, url) {
 }
 
 ipcMain.handle("stream-donations-rumble", async (event, payload) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return "refused";
-  const action = payload && payload.action;
-  if (action === "login") return openRumbleLogin();
-  if (action === "chat") return openRumbleChat(payload && payload.url);
-  if (action === "send") return sendRumbleChat(payload && payload.text, payload && payload.url);
-  return "refused";
+  try {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return "refused";
+    const action = payload && payload.action;
+    if (action === "login") return await openRumbleLogin();
+    if (action === "chat") return await openRumbleChat(payload && payload.url);
+    if (action === "send") return await sendRumbleChat(payload && payload.text, payload && payload.url);
+    if (action === "read") return await readRumbleChannelPage(payload && payload.url);
+    return "refused";
+  } catch (_error) {
+    const action = payload && payload.action;
+    if (action === "read") return "";
+    if (action === "send") return "failed";
+    return "refused";
+  }
 });
 
 const YOUTUBE_LOGIN_URL = "https://www.youtube.com/signin";
+
+const RUMBLE_CHANNEL_TABS = new Set(["about", "clips", "live", "livestreams", "shorts", "videos"]);
+const RUMBLE_READ_MS = 20000;
+
+function rumbleChannelPageUrl(url) {
+  if (typeof url !== "string") return "";
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (_error) {
+    return "";
+  }
+  if (parsed.protocol !== "https:") return "";
+  if (parsed.hostname.toLowerCase() !== "rumble.com") return "";
+  if (parsed.port && parsed.port !== "443") return "";
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return "";
+  const parts = parsed.pathname.split("/").filter(Boolean);
+  if (parts.length < 2 || (parts[0] !== "c" && parts[0] !== "user")) return "";
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/.test(parts[1])) return "";
+  if (parts.length > 3) return "";
+  if (parts.length === 3 && !RUMBLE_CHANNEL_TABS.has(parts[2].toLowerCase())) return "";
+  const kept = parts.length === 3 ? parts.slice(0, 2) : parts;
+  return "https://rumble.com/" + kept.join("/");
+}
+
+function rumbleChannelExtractCode() {
+  return `(function () {
+    var title = document.title || "";
+    if (/just a moment/i.test(title)) return "blocked";
+    if (document.querySelector("#challenge-form, #cf-challenge-running, .cf-browser-verification")) return "blocked";
+    var chunks = [];
+    var used = 0;
+    var limit = 180000;
+    function push(piece) {
+      if (!piece || used + piece.length > limit) return false;
+      chunks.push(piece);
+      used += piece.length;
+      return true;
+    }
+    var sawGrid = false;
+    var blocks = document.querySelectorAll('script[type="application/json"]');
+    var index;
+    for (index = 0; index < blocks.length; index += 1) {
+      var text = blocks[index].textContent || "";
+      var parsed = null;
+      try { parsed = JSON.parse(text); } catch (err) { parsed = null; }
+      var listed = parsed && parsed.items;
+      if (!Array.isArray(listed)) continue;
+      sawGrid = true;
+      if (!push('<script type="application/json">' + text.split("<").join("\\\\u003c") + '</script>')) break;
+    }
+    var cards = document.querySelectorAll("div.videostream");
+    for (index = 0; index < cards.length && index < 40; index += 1) {
+      var card = cards[index];
+      var idNode = card.querySelector("[data-video-id]");
+      var id = idNode ? (idNode.getAttribute("data-video-id") || "") : "";
+      if (!/^[0-9]{1,20}$/.test(id)) continue;
+      var live = card.querySelector(".videostream__status--live");
+      var badge = live ? '<span class="videostream__status--live"></span>' : "";
+      if (live) sawGrid = true;
+      push('<div class="videostream thumbnail" data-video-id="' + id + '">' + badge);
+    }
+    function slimItem(item) {
+      if (!item || typeof item !== "object") return null;
+      var videoId = item.id;
+      if (typeof videoId !== "number" && (typeof videoId !== "string" || !/^[0-9]{1,20}$/.test(videoId))) return null;
+      var name = typeof item.title === "string" ? item.title.slice(0, 180) : "";
+      var watchers = typeof item.watching_now === "number" ? item.watching_now : 0;
+      return {
+        id: videoId,
+        title: name,
+        live: item.live === true,
+        live_placeholder: item.live_placeholder === true,
+        livestream_status: typeof item.livestream_status === "number" ? item.livestream_status : 0,
+        watching_now: watchers,
+        is_chat_disabled: item.is_chat_disabled === true
+      };
+    }
+    var grids = document.querySelectorAll("rum-videos-grid");
+    var gridIndex;
+    var fromGrid = false;
+    for (gridIndex = 0; gridIndex < grids.length; gridIndex += 1) {
+      var source = grids[gridIndex].items;
+      if (!Array.isArray(source) || !source.length) {
+        var embedded = grids[gridIndex].embededData;
+        source = embedded && Array.isArray(embedded.items) ? embedded.items : null;
+      }
+      if (!Array.isArray(source) || !source.length) continue;
+      var slim = [];
+      var itemIndex;
+      for (itemIndex = 0; itemIndex < source.length && slim.length < 40; itemIndex += 1) {
+        var row = slimItem(source[itemIndex]);
+        if (row) slim.push(row);
+      }
+      if (!slim.length) continue;
+      fromGrid = true;
+      var encoded = JSON.stringify({ items: slim }).split("<").join("\\\\u003c");
+      if (!push('<script type="application/json">' + encoded + '</script>')) break;
+    }
+    if (!fromGrid) {
+      var hosts = document.querySelectorAll("rum-card-video");
+      var cardRows = [];
+      for (index = 0; index < hosts.length && cardRows.length < 40; index += 1) {
+        var host = hosts[index];
+        var hostId = host.getAttribute("video-id") || "";
+        if (!/^[0-9]{1,20}$/.test(hostId)) continue;
+        var hint = host.getAttribute("hints") || "";
+        var hostWatchers = Number(host.getAttribute("watching-now") || 0);
+        if (!isFinite(hostWatchers) || hostWatchers < 0) hostWatchers = 0;
+        cardRows.push({
+          id: hostId,
+          title: "",
+          live: hint === "live",
+          live_placeholder: hint === "scheduled" && hostWatchers <= 0,
+          livestream_status: hint === "live" || hostWatchers > 0 ? 1 : 0,
+          watching_now: hostWatchers,
+          is_chat_disabled: false
+        });
+      }
+      if (cardRows.length) {
+        fromGrid = true;
+        var cardJson = JSON.stringify({ items: cardRows }).split("<").join("\\\\u003c");
+        push('<script type="application/json">' + cardJson + '</script>');
+      }
+    }
+    if (sawGrid || fromGrid) chunks.push("<!-- rumble-grid -->");
+    return chunks.join("\\n");
+  })()`;
+}
+
+function readRumbleChannelPage(url) {
+  const target = rumbleChannelPageUrl(url);
+  if (!target) return Promise.resolve("");
+  return new Promise((resolve) => {
+    let settled = false;
+    const rumbleWindow = new BrowserWindow({
+      show: false,
+      width: 480,
+      height: 760,
+      autoHideMenuBar: true,
+      title: "Rumble",
+      backgroundColor: "#131416",
+      webPreferences: rumbleWebPreferences(),
+    });
+    rumbleReadWindows.add(rumbleWindow);
+    attachRumbleGuards(rumbleWindow);
+    let last = "";
+    const finish = (html) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(poll);
+      clearTimeout(timer);
+      rumbleReadWindows.delete(rumbleWindow);
+      if (!rumbleWindow.isDestroyed()) rumbleWindow.destroy();
+      resolve(typeof html === "string" ? html : "");
+    };
+    const pull = () => {
+      if (settled || rumbleWindow.isDestroyed()) return;
+      rumbleWindow.webContents.executeJavaScript(rumbleChannelExtractCode(), true).then((html) => {
+        if (settled || typeof html !== "string") return;
+        if (html === "blocked") {
+          if (!rumbleWindow.isDestroyed() && !rumbleWindow.isVisible()) rumbleWindow.show();
+          return;
+        }
+        if (html) last = html;
+        if (html.indexOf("<!-- rumble-grid -->") >= 0) finish(html);
+      }).catch(() => {});
+    };
+    const timer = setTimeout(() => finish(last), RUMBLE_READ_MS);
+    const poll = setInterval(pull, 1000);
+    rumbleWindow.webContents.on("did-finish-load", () => setTimeout(pull, 300));
+    rumbleWindow.webContents.on("did-fail-load", (_event, _code, _desc, _failedUrl, isMainFrame) => {
+      if (isMainFrame) finish("");
+    });
+    rumbleWindow.on("closed", () => finish(""));
+    rumbleWindow.loadURL(target).catch(() => finish(""));
+  });
+}
+
+function spellWords(list) {
+  const words = [];
+  const seen = new Set();
+  (Array.isArray(list) ? list : []).forEach((item) => {
+    if (typeof item !== "string") return;
+    const word = item.trim();
+    const key = word.toLowerCase();
+    if (!word || word.length > 40 || /\s/.test(word) || seen.has(key)) return;
+    seen.add(key);
+    words.push(word);
+  });
+  return words.slice(0, 200);
+}
+
+function applySpellWords(list) {
+  const spell = session.defaultSession;
+  const wanted = spellWords(list);
+  const keep = new Set(wanted.map((word) => word.toLowerCase()));
+  let current = [];
+  try {
+    current = spell.listWordsInSpellCheckerDictionary() || [];
+  } catch (_error) {
+    current = [];
+  }
+  if (!Array.isArray(current)) current = [];
+  current.forEach((word) => {
+    if (!keep.has(String(word).toLowerCase())) {
+      try {
+        spell.removeWordFromSpellCheckerDictionary(word);
+      } catch (_error) {
+        /* The dictionary is already without that word. */
+      }
+    }
+  });
+  wanted.forEach((word) => {
+    try {
+      spell.addWordToSpellCheckerDictionary(word);
+    } catch (_error) {
+      /* A word the dictionary rejects stays in the Settings list. */
+    }
+  });
+}
+
+function enableAppSpellcheck() {
+  const spell = session.defaultSession;
+  let available = [];
+  try {
+    available = spell.availableSpellCheckerLanguages || [];
+  } catch (_error) {
+    available = [];
+  }
+  const preferred = typeof app.getPreferredSystemLanguages === "function"
+    ? app.getPreferredSystemLanguages()
+    : [app.getLocale()];
+  const chosen = [];
+  preferred.forEach((lang) => {
+    const base = String(lang || "").replace(/_/g, "-");
+    if (!base) return;
+    if (available.indexOf(base) !== -1 && chosen.indexOf(base) === -1) chosen.push(base);
+    else {
+      const short = base.split("-")[0];
+      const match = available.find((item) => item === short || item.indexOf(short + "-") === 0);
+      if (match && chosen.indexOf(match) === -1) chosen.push(match);
+    }
+  });
+  if (!chosen.length && available.indexOf("en-US") !== -1) chosen.push("en-US");
+  if (!chosen.length) return;
+  try {
+    spell.setSpellCheckerLanguages(chosen.slice(0, 1));
+  } catch (_error) {
+    /* The app still checks spelling in the session's own language. */
+  }
+}
+
+function attachAppSpellMenu(contents) {
+  contents.on("context-menu", (_event, params) => {
+    const menu = new Menu();
+    const suggestions = (params && params.dictionarySuggestions) || [];
+    if (params && params.misspelledWord) {
+      suggestions.forEach((suggestion) => {
+        menu.append(new MenuItem({
+          label: suggestion,
+          click: () => contents.replaceMisspelling(suggestion),
+        }));
+      });
+      if (suggestions.length) menu.append(new MenuItem({ type: "separator" }));
+      menu.append(new MenuItem({
+        label: "Add to ignore list",
+        click: () => contents.send("spell-ignore-add", params.misspelledWord),
+      }));
+    }
+    if (params && params.isEditable) {
+      if (menu.items.length) menu.append(new MenuItem({ type: "separator" }));
+      menu.append(new MenuItem({ role: "cut" }));
+      menu.append(new MenuItem({ role: "copy" }));
+      menu.append(new MenuItem({ role: "paste" }));
+      menu.append(new MenuItem({ role: "selectAll" }));
+    } else if (params && params.selectionText) {
+      if (menu.items.length) menu.append(new MenuItem({ type: "separator" }));
+      menu.append(new MenuItem({ role: "copy" }));
+    }
+    if (menu.items.length) menu.popup({ window: BrowserWindow.fromWebContents(contents) });
+  });
+}
+
+ipcMain.handle("stream-donations-spell", (event, payload) => {
+  try {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return "refused";
+    applySpellWords(payload && payload.words);
+    return "ok";
+  } catch (_error) {
+    return "ok";
+  }
+});
+
 const YOUTUBE_PARTITION = "persist:stream-donations-youtube";
 const YOUTUBE_HOSTS = new Set(["youtube.com", "www.youtube.com", "accounts.google.com"]);
 const YOUTUBE_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
@@ -1354,20 +1691,28 @@ function withCaBundle(env, root) {
 function startCollector() {
   const root = collectorRoot();
   fs.mkdirSync(dataDir(), { recursive: true });
+  const env = {
+    ...process.env,
+    PYTHONPATH: root,
+    PYTHONUNBUFFERED: "1",
+    PYTHONNOUSERSITE: "1",
+    STREAM_DONATIONS_TOKEN: TOKEN,
+    STREAM_DONATIONS_DATA: dataDir(),
+    STREAM_DONATIONS_STOP_ON_STDIN: "1",
+    STREAM_DONATIONS_NOTIFY: process.platform === "linux" ? "" : "shell",
+  };
+  // Another program, including another AppImage, can leave PYTHONHOME pointed
+  // at its own Python. The packaged interpreter then looks there for encodings
+  // and exits. Host Python, and STREAM_DONATIONS_PYTHON, keep the variable.
+  if (pythonCommand() === bundledPython()) {
+    delete env.PYTHONHOME;
+    delete env.PYTHONPLATLIBDIR;
+  }
   const child = spawn(
     pythonCommand(),
     ["-m", "streamdonations", "serve", "--port", String(PORT)],
     {
-      env: withCaBundle({
-        ...process.env,
-        PYTHONPATH: root,
-        PYTHONUNBUFFERED: "1",
-        PYTHONNOUSERSITE: "1",
-        STREAM_DONATIONS_TOKEN: TOKEN,
-        STREAM_DONATIONS_DATA: dataDir(),
-        STREAM_DONATIONS_STOP_ON_STDIN: "1",
-        STREAM_DONATIONS_NOTIFY: process.platform === "linux" ? "" : "shell",
-      }, root),
+      env: withCaBundle(env, root),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     },
@@ -1572,6 +1917,7 @@ async function openWindow(port) {
   });
 
   mainWindow = window;
+  attachAppSpellMenu(window.webContents);
   attachChatWebviews(window.webContents);
   window.on("close", () => {
     closeRumbleWindows();
@@ -1596,6 +1942,7 @@ app.setPath("userData", path.join(dataDir(), "window"));
 
 app.whenReady().then(async () => {
   try {
+    enableAppSpellcheck();
     const child = startCollector();
     const port = await waitForReady(child);
     await openWindow(port);

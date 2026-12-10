@@ -197,7 +197,7 @@ def stream_title_from_channel_html(html: str) -> str:
                 continue
             if str(video_id) != chat_id:
                 continue
-            if item.get("live") is not True and item.get("live_placeholder") is not True:
+            if not _on_now(item) and item.get("live_placeholder") is not True:
                 continue
             return ledger_title(item.get("title"))
     return ""
@@ -235,11 +235,28 @@ def _grid_broadcast_ids(html: str) -> tuple[list[str], list[str]]:
             text = str(video_id)
             if not text.isdigit():
                 continue
-            if item.get("live") is True:
+            if _on_now(item):
                 live.append(text)
             elif item.get("live_placeholder") is True:
                 upcoming.append(text)
-    return live, upcoming
+    return list(dict.fromkeys(live)), list(dict.fromkeys(upcoming))
+
+
+def _on_now(item: dict) -> bool:
+    """True when that grid row is the broadcast viewers are in.
+
+    Older pages set live. The current channel grid leaves live false and keeps
+    live_placeholder set while the broadcast is on; livestream_status is 1 then,
+    and watching_now is the viewer count. A past video has chat disabled.
+    """
+    if item.get("live") is True:
+        return True
+    if item.get("livestream_status") == 1:
+        return True
+    watching = item.get("watching_now")
+    if isinstance(watching, bool) or not isinstance(watching, (int, float)) or watching <= 0:
+        return False
+    return item.get("is_chat_disabled") is not True
 
 
 def chat_id_from_html(html: str) -> str:
@@ -444,6 +461,8 @@ class RumbleClient:
         self._chat_detail = ""
         self._chat_error = ""
         self._chat_level = ""
+        self._adopted_chat_id = ""
+        self._channel_blocked_until = 0.0
 
     def configured(self) -> bool:
         if self.store.get_setting("rumble_api_url"):
@@ -626,6 +645,55 @@ class RumbleClient:
         watch = self.store.get_setting("rumble_watch").strip()
         return f"watch\n{watch}" if watch else ""
 
+    def adopt_live_chat(self, chat_id: str) -> None:
+        """Follow the chat id a Rumble window already read off the channel page.
+
+        Connecting then receives Rumble's first event, which is the chat already
+        on screen, so a rant from before this collector started is still stored.
+        The same id while that stream is already up does not reconnect.
+        """
+        text = str(chat_id or "").strip()
+        if not re.fullmatch(r"[0-9]{1,20}", text):
+            return
+        alive = self._chat_thread is not None and self._chat_thread.is_alive()
+        if text == self._adopted_chat_id and self._chat_level == "ok" and alive:
+            return
+        self._adopted_chat_id = text
+        if self._chat_target.startswith("live\n"):
+            self._chat_stop.set()
+            self._close_sse()
+
+    def _release_live_chat(self, chat_id: str) -> None:
+        if self._adopted_chat_id == str(chat_id):
+            self._adopted_chat_id = ""
+
+    def _live_chat_id(self, channel: str) -> str | None:
+        """Chat id for follow live. A window-read id wins over a blocked download."""
+        if self._adopted_chat_id:
+            return self._adopted_chat_id
+        if time.monotonic() < self._channel_blocked_until:
+            return None
+        try:
+            return self.resolve_live_channel(channel)
+        except ApiError as exc:
+            if exc.status != 403:
+                raise
+            self._channel_blocked_until = time.monotonic() + 120
+            self._chat_error = ""
+            self._chat_level = "idle"
+            self._chat_detail = (
+                "Rumble's channel page blocked the collector. "
+                "The Rumble window reads that page, then public chat connects, "
+                "including rants already on screen."
+            )
+            self.store.set_status("rumble", "idle", self._chat_detail)
+            self.store.log(
+                "rumble",
+                "info",
+                "Rumble's channel page returned HTTP 403. Public chat waits for the Rumble window.",
+            )
+            return None
+
     def _ensure_chat(self) -> None:
         target = self._chat_source()
         self._chat_for = remember_chat(self._chat_feed, "rumble", self._chat_for, target)
@@ -651,18 +719,21 @@ class RumbleClient:
         while not stop.is_set() and not self.store.collection_paused():
             try:
                 if mode == "live":
-                    chat_id = self.resolve_live_channel(source)
+                    chat_id = self._live_chat_id(source)
                     if stop.is_set() or self.store.collection_paused():
                         return
                     if not chat_id:
-                        self._chat_error = ""
-                        self._chat_level = "idle"
-                        self._chat_detail = (
-                            "That channel is not live. Chat waits until the channel page shows a live video "
-                            "or an upcoming one whose chat is open."
-                        )
-                        self.store.set_status("rumble", "idle", self._chat_detail)
-                        stop.wait(30)
+                        if time.monotonic() >= self._channel_blocked_until:
+                            self._chat_error = ""
+                            self._chat_level = "idle"
+                            self._chat_detail = (
+                                "That channel is not live. Chat waits until the channel page shows a live video "
+                                "or an upcoming one whose chat is open."
+                            )
+                            self.store.set_status("rumble", "idle", self._chat_detail)
+                            stop.wait(30)
+                        else:
+                            stop.wait(5)
                         continue
                 else:
                     chat_id = self.resolve_chat_id(source)
@@ -701,6 +772,7 @@ class RumbleClient:
             self._sse_response = response
         try:
             if response.status == 204:
+                self._release_live_chat(str(chat_id))
                 raise ApiError(f"Rumble has no live chat for video {chat_id} right now.")
             if response.status >= 400:
                 raise ApiError(f"Rumble chat returned HTTP {response.status} for video {chat_id}.")

@@ -384,6 +384,29 @@ class NormalizeTests(unittest.TestCase):
             live_chat_id_from_channel_html(two_upcoming)
         self.assertEqual(stream_title_from_channel_html(live + second), "")
         self.assertEqual(stream_title_from_channel_html(two_upcoming), "")
+        airing = """
+        <script type="application/json">
+        {"items":[
+          {"id":222,"title":"Now","live":false,"live_placeholder":true,"livestream_status":1,"watching_now":4,"is_chat_disabled":false},
+          {"id":111,"title":"Old","live":false,"live_placeholder":false,"livestream_status":0,"watching_now":0,"is_chat_disabled":true}
+        ]}
+        </script>
+        """
+        self.assertEqual(live_chat_id_from_channel_html(airing), "222")
+        self.assertEqual(stream_title_from_channel_html(airing), "Now")
+        scheduled = airing.replace(
+            '"livestream_status":1,"watching_now":4',
+            '"livestream_status":0,"watching_now":0',
+        )
+        self.assertEqual(live_chat_id_from_channel_html(scheduled), "222")
+        replay = """
+        <script type="application/json">
+        {"items":[
+          {"id":555,"title":"Replay","live":false,"live_placeholder":false,"livestream_status":0,"watching_now":9,"is_chat_disabled":true}
+        ]}
+        </script>
+        """
+        self.assertIsNone(live_chat_id_from_channel_html(replay))
         self.assertEqual(
             rumble_channel_page_url("https://rumble.com/c/SampleNewsTV/livestreams"),
             "https://rumble.com/c/SampleNewsTV",

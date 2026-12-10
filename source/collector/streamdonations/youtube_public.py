@@ -160,10 +160,19 @@ def live_video_from_channel_html(html: str) -> str | None:
 
     That is the one on now, or the upcoming one whose waiting-room chat is
     already open. A channel page lists many videos. The canonical watch link
-    has to be that broadcast. A loose videoId is not.
+    has to be that broadcast. A loose videoId is not. A /live page can also
+    leave the canonical link unset and still describe the current broadcast
+    in the watch-page block.
     """
     if "consent.youtube.com" in html and "ytInitialData" not in html:
         raise ValueError("YouTube returned a consent page instead of the channel.")
+    found = _live_video_from_canonical(html)
+    if found:
+        return found
+    return _live_video_from_watch_block(html)
+
+
+def _live_video_from_canonical(html: str) -> str | None:
     canon = re.search(
         r'<link rel="canonical" href="https://(?:www\.)?youtube\.com/watch\?v=([A-Za-z0-9_-]{11})(?:&[^"]*)?"',
         html,
@@ -192,6 +201,29 @@ def live_video_from_channel_html(html: str) -> str | None:
     if live_at < 0 or (offline_at >= 0 and offline_at < live_at):
         return None
     return video_id
+
+
+def _live_video_from_watch_block(html: str) -> str | None:
+    """Current broadcast when the canonical link is missing or not a watch URL.
+
+    The watch block names that video, then says whether it is live. A later
+    recommendation is not that video.
+    """
+    primary = html.find('"videoPrimaryInfoRenderer":')
+    if primary < 0:
+        return None
+    head = html[max(0, primary - 8000):primary]
+    ids = re.findall(r'"watchEndpoint":\{"videoId":"([A-Za-z0-9_-]{11})"', head)
+    if not ids:
+        return None
+    video_id = ids[-1]
+    tail = html[primary:primary + 8000]
+    stop = tail.find('"secondaryResults"')
+    if stop > 0:
+        tail = tail[:stop]
+    if '"isUpcoming":true' in tail or '"isLive":true' in tail:
+        return video_id
+    return None
 
 
 def stream_title_from_youtube_html(html: str) -> str:

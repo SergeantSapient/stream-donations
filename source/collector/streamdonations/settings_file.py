@@ -22,6 +22,7 @@ TAB_KEYS = (
     "show_top_donors",
     "chat_extra",
     "ledger_page_size",
+    "spell_ignore",
 )
 
 # Never copy these into a file or apply them from one, even if a later edit

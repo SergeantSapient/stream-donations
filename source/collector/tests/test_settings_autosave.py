@@ -10,6 +10,7 @@ from pathlib import Path
 
 from streamdonations.presets import COMMAND_FIELDS, ledger_settings, parse_presets, upsert_preset
 from streamdonations.service import Service
+from streamdonations.settings_file import export_settings
 from streamdonations.store import Store
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -81,6 +82,21 @@ class PresetApplyTests(unittest.TestCase):
         tab = next(item for item in self.store.ledger_snapshots() if item["id"] == self.store._active_stream_id())
         self.assertEqual(tab["youtube_chat_commands"], "1")
         self.assertEqual(tab["rumble_chat_commands"], "0")
+
+    def test_spell_ignore_is_shared_and_one_word_per_line(self):
+        self.service.apply_settings({"spell_ignore": "Rumble\nrumble\nwell-known\n"})
+        self.assertEqual(self.store.get_setting("spell_ignore"), "Rumble\nwell-known")
+        self.store.add_stream()
+        self.assertEqual(self.store.get_setting("spell_ignore"), "Rumble\nwell-known")
+        with self.assertRaises(ValueError) as caught:
+            self.service.apply_settings({"spell_ignore": "two words"})
+        self.assertEqual(str(caught.exception), "Each ignored word goes on its own line.")
+        exported = export_settings(
+            {"spell_ignore": self.store.get_setting("spell_ignore"), "membership_price": "4.99"}
+        )
+        self.assertIn(b"well-known", exported)
+        self.service.apply_settings({"spell_ignore": ""})
+        self.assertEqual(self.store.get_setting("spell_ignore"), "")
 
     def test_the_save_route_passes_the_switches_through(self):
         from streamdonations.server import App

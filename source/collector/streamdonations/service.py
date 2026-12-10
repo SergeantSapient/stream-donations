@@ -20,6 +20,8 @@ from .kick import KickClient
 from .kick_public import kick_popup_chat_url, kick_slug, validate_kick_watch
 from .rumble import (
     RumbleClient,
+    live_chat_id_from_channel_html,
+    rumble_channel_page_url,
     rumble_popup_chat_url,
     validate_rumble_api_url,
     validate_rumble_channel,
@@ -64,6 +66,7 @@ _ALLOWED_SETTINGS = {
     "kick_public_base",
     "membership_price",
     "ledger_page_size",
+    "spell_ignore",
     "tiers_enabled",
     "show_top_donors",
     "chat_extra",
@@ -292,21 +295,40 @@ class Service:
         message = collapsed_chat_text(text)
         return {"results": [self._send_chat_one(name, message, tab) for name in chosen]}
 
-    def rumble_popup(self, stream_id: str | None = None) -> dict:
-        """Pop-out URL for one ledger. Resolved when that button, or a BLUE line, is used."""
-        tab = None
-        if stream_id:
-            tab = self._ledger_tab(stream_id)
-            if tab is None:
-                raise ValueError("Unknown stream tab.")
-            if str(tab.get("collection_paused") or "") != "0":
-                raise ValueError("That ledger is disconnected.")
+    def rumble_popup(self, stream_id: str | None = None, *, window: bool = False) -> dict:
+        """Pop-out URL for one ledger. Resolved when that button, or a BLUE line, is used.
+
+        window=True, while follow live is on, names the channel page for the
+        Rumble window to read. This process does not download that page.
+        """
+        tab = self._rumble_tab(stream_id)
+        if window and self._rumble_following(tab):
+            channel = self._rumble_field(tab, "rumble_channel")
+            if not channel:
+                raise ValueError("This ledger has no Rumble channel.")
+            return {"page": rumble_channel_page_url(channel)}
         try:
             chat_id = self._rumble_chat_id(tab)
             url = rumble_popup_chat_url(chat_id)
         except ApiError:
             raise ApiError("That Rumble chat could not be opened.")
         return {"url": url}
+
+    def rumble_popup_from_html(self, html: object, stream_id: str | None = None) -> dict:
+        """Pop-out URL from a channel page the Rumble window already loaded."""
+        tab = self._rumble_tab(stream_id)
+        if not self._rumble_following(tab):
+            raise ValueError("Follow live is off for that ledger.")
+        if not isinstance(html, str):
+            raise ValueError("That Rumble chat could not be opened.")
+        text = html.strip()
+        if not text or len(text) > 700_000:
+            raise ValueError("That Rumble chat could not be opened.")
+        chat_id = live_chat_id_from_channel_html(text)
+        if not chat_id:
+            raise ValueError("That Rumble channel has no chat open.")
+        self._adopt_rumble_chat(tab, str(chat_id))
+        return {"url": rumble_popup_chat_url(str(chat_id))}
 
     def youtube_popup(self) -> dict:
         """Pop-out URL for the open ledger. Resolved when that button is used."""
@@ -431,21 +453,46 @@ class Service:
         self.store.log(platform, "info", "Sent a chat message.")
         return {"platform": platform, "ok": True}
 
-    def _rumble_chat_id(self, tab: dict | None = None) -> str:
-        def field(key: str) -> str:
-            if tab is None:
-                return self.store.get_setting(key).strip()
-            return str(tab.get(key) or "").strip()
+    def _rumble_tab(self, stream_id: str | None) -> dict | None:
+        if not stream_id:
+            return None
+        tab = self._ledger_tab(stream_id)
+        if tab is None:
+            raise ValueError("Unknown stream tab.")
+        if str(tab.get("collection_paused") or "") != "0":
+            raise ValueError("That ledger is disconnected.")
+        return tab
 
-        if field("rumble_follow_live") == "1":
-            channel = field("rumble_channel")
+    def _rumble_field(self, tab: dict | None, key: str) -> str:
+        if tab is None:
+            return self.store.get_setting(key).strip()
+        return str(tab.get(key) or "").strip()
+
+    def _rumble_following(self, tab: dict | None) -> bool:
+        return self._rumble_field(tab, "rumble_follow_live") == "1"
+
+    def _adopt_rumble_chat(self, tab: dict | None, chat_id: str) -> None:
+        """Hand a window-read chat id to the ledger that is collecting that channel."""
+        client = self.rumble
+        if tab is not None:
+            tab_id = str(tab.get("id") or "")
+            if tab_id and tab_id != self.store._active_stream_id():
+                bundle = self._others.get(tab_id)
+                if bundle is None:
+                    return
+                client = bundle.rumble
+        client.adopt_live_chat(chat_id)
+
+    def _rumble_chat_id(self, tab: dict | None = None) -> str:
+        if self._rumble_following(tab):
+            channel = self._rumble_field(tab, "rumble_channel")
             if not channel:
                 raise ValueError("This ledger has no Rumble channel.")
             chat_id = self.rumble.resolve_live_channel(channel)
             if not chat_id:
                 raise ValueError("That Rumble channel has no chat open.")
             return str(chat_id)
-        watch = field("rumble_watch")
+        watch = self._rumble_field(tab, "rumble_watch")
         if not watch:
             raise ValueError("This ledger has no Rumble video.")
         return self.rumble.resolve_chat_id(watch)
@@ -727,6 +774,12 @@ class Service:
                     clears.append(key)
             elif key == "ledger_page_size":
                 updates[key] = _bounded_int(value, 1, 500, "Ledger page size")
+            elif key == "spell_ignore":
+                text = normalize_spell_ignore(value)
+                if text:
+                    updates[key] = text
+                else:
+                    clears.append(key)
             elif key in {"tiers_enabled", "show_top_donors"}:
                 updates[key] = "1" if _flag(value) else "0"
             elif key == "chat_extra":
@@ -775,7 +828,12 @@ class Service:
         self._poll_soon(changed)
 
     # A chat command switch changes no request. Everything else for a platform can.
-    _NO_POLL_KEYS = frozenset({"youtube_chat_commands", "rumble_chat_commands", "kick_chat_commands"})
+    _NO_POLL_KEYS = frozenset({
+        "youtube_chat_commands",
+        "rumble_chat_commands",
+        "kick_chat_commands",
+        "spell_ignore",
+    })
 
     def _poll_soon(self, changed: set[str]) -> None:
         """Pick up new credentials or addresses on the next loop instead of waiting out the interval."""
@@ -841,6 +899,32 @@ def _youtube_poll_seconds(value: object) -> str:
     # A saved 30 or 90 second interval is raised, not rejected, so an open
     # settings form from before this floor still saves the rest of the form.
     return str(clamp_poll_seconds(number))
+
+
+_SPELL_WORD = re.compile(r"^[^\W\d_](?:[^\W\d_]|[0-9]|['’\-]){0,39}$", re.UNICODE)
+
+
+def normalize_spell_ignore(value: object) -> str:
+    """One word per line. Blank lines and repeated words are dropped."""
+    text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > 4000:
+        raise ValueError("The ignore list is limited to 4000 characters.")
+    words: list[str] = []
+    seen: set[str] = set()
+    for line in text.split("\n"):
+        word = line.strip()
+        if not word:
+            continue
+        if len(words) >= 200:
+            raise ValueError("The ignore list is limited to 200 words.")
+        if _SPELL_WORD.fullmatch(word) is None:
+            raise ValueError("Each ignored word goes on its own line.")
+        key = word.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        words.append(word)
+    return "\n".join(words)
 
 
 def displayed_ledger_page_size(value: object) -> int:

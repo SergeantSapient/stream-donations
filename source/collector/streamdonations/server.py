@@ -368,7 +368,12 @@ class App:
             return json_response(200, {"ok": True})
         if path == "/api/chat/rumble" and method == "GET":
             stream = _one(query, "stream").strip()
-            return json_response(200, self.service.rumble_popup(stream or None))
+            window = _one(query, "via").strip() == "window"
+            return json_response(200, self.service.rumble_popup(stream or None, window=window))
+        if path == "/api/chat/rumble" and method == "POST":
+            payload = _object(body)
+            stream = str(payload.get("stream") or "").strip()
+            return json_response(200, self.service.rumble_popup_from_html(payload.get("html"), stream or None))
         if path == "/api/chat/youtube" and method == "GET":
             return json_response(200, self.service.youtube_popup())
         if path == "/api/chat/kick" and method == "GET":
@@ -790,6 +795,7 @@ class App:
             "kick_public_base": self.store.get_setting("kick_public_base"),
             "membership_price": self.store.get_setting("membership_price"),
             "ledger_page_size": displayed_ledger_page_size(self.store.get_setting("ledger_page_size")),
+            "spell_ignore": self.store.get_setting("spell_ignore"),
             "tiers_enabled": self.store.get_setting("tiers_enabled") == "1",
             "show_top_donors": self.store.get_setting("show_top_donors", "1") != "0",
             "chat_extra": self.store.get_setting("chat_extra"),

@@ -317,6 +317,41 @@ class ChatSendTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "That Rumble chat could not be opened.")
         self.assertNotIn("leaked", str(caught.exception))
 
+    def test_rumble_follow_live_page_is_read_in_the_window(self):
+        self.store.set_setting("rumble_follow_live", "1")
+        self.store.set_setting("rumble_channel", "https://rumble.com/user/example/live")
+        self.assertEqual(
+            self.service.rumble_popup(window=True),
+            {"page": "https://rumble.com/user/example"},
+        )
+        self.assertEqual(self.transport.calls, [])
+        html = (
+            '<script type="application/json">'
+            '{"items":[{"id":222,"live":true,"title":"Secret title"}]}'
+            "</script>"
+        )
+        self.assertEqual(
+            self.service.rumble_popup_from_html(html),
+            {"url": "https://rumble.com/chat/popup/222"},
+        )
+        self.assertEqual(self.service.rumble._adopted_chat_id, "222")
+        logged = "\n".join(row["message"] for row in self.store.recent_log())
+        self.assertNotIn("Secret title", logged)
+        self.assertNotIn("rumble.com", logged)
+        with self.assertRaises(ValueError) as empty:
+            self.service.rumble_popup_from_html("<html></html>")
+        self.assertEqual(str(empty.exception), "That Rumble channel has no chat open.")
+        self.store.set_setting("rumble_follow_live", "0")
+        self.store.set_setting("rumble_watch", "446413572")
+        with self.assertRaises(ValueError) as off:
+            self.service.rumble_popup_from_html(html)
+        self.assertEqual(str(off.exception), "Follow live is off for that ledger.")
+        self.assertEqual(
+            self.service.rumble_popup(window=True),
+            {"url": "https://rumble.com/chat/popup/446413572"},
+        )
+        self.assertEqual(self.transport.calls, [])
+
     def test_youtube_and_kick_popups_use_the_site_chat(self):
         self.assertEqual(YOUTUBE_LOGIN_URL, "https://www.youtube.com/signin")
         self.assertEqual(KICK_LOGIN_URL, "https://kick.com/login")
@@ -546,7 +581,31 @@ class ChatSendPageTests(unittest.TestCase):
         self.assertIn('name !== "rumble"', composer)
         self.assertIn("platforms: apiPlatforms", composer)
         self.assertIn("postRumbleChat(", composer)
+        self.assertIn("There is nowhere to post.", composer)
         self.assertNotIn("executeJavaScript", composer)
+        self.assertIn("via=window", script)
+        self.assertIn("rumbleReadPage", script)
+        self.assertIn('id="spell-ignore"', page)
+        self.assertIn("Add to ignore list", main)
+        self.assertIn('error.code !== "EPIPE"', main)
+        self.assertIn("ignoreClosedPipe(process.stderr)", main)
+        self.assertIn("Array.isArray(current)", main)
+        extract = main.split("function rumbleChannelExtractCode(", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("rum-videos-grid", extract)
+        self.assertIn("livestream_status", extract)
+        self.assertIn("<!-- rumble-grid -->", extract)
+        reader = main.split("function readRumbleChannelPage(", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("<!-- rumble-grid -->", reader)
+        self.assertIn('html === "blocked"', reader)
+        page_read = script.split("function refreshRumbleCollectionPage(", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("resolveRumblePopup()", page_read)
+        self.assertIn("rumble-follow-live", page_read)
+        self.assertIn("Public chat", page_read)
+        self.assertNotIn("executeJavaScript", page_read)
+        boot = script.split("function boot(", 1)[1]
+        self.assertIn("refreshRumbleCollectionPage()", boot)
+        self.assertIn("spellWords", preload)
+        self.assertIn("onSpellIgnore", preload)
         settings = (root / "collector/streamdonations/settings_file.py").read_text(encoding="utf-8")
         self.assertNotIn("stream-donations-rumble-chat", settings)
         injection = main.split("function sendRumbleChat(", 1)[1].split('ipcMain.handle("stream-donations-rumble"', 1)[0]
@@ -560,6 +619,7 @@ class ChatSendPageTests(unittest.TestCase):
         self.assertNotIn("focusable:", main)
         browser = main.split("function openRumbleBrowserWindow(", 1)[1].split("\nfunction ", 1)[0]
         self.assertNotIn("show:", browser)
+        self.assertNotIn("attachAppSpellMenu", browser)
         self.assertNotIn("skipTaskbar", browser)
         self.assertNotIn("preload", browser)
         self.assertNotIn("payload", injection)
@@ -820,6 +880,9 @@ class ChatSendPageTests(unittest.TestCase):
         self.assertNotIn("is-collapsed", opened)
         self.assertNotIn("utilityChatCollapsed", opened)
         self.assertNotIn("saveUtilityChatPref", opened)
+        self.assertIn('spec.platform === "rumble"', opened)
+        self.assertIn("resolveRumblePopup()", opened)
+        self.assertIn("api(spec.path)", opened)
         self.assertNotIn("no chat open", script)
         readme = (Path(__file__).resolve().parents[3] / "README.md").read_text(encoding="utf-8")
         self.assertIn("A chat with no address on the open ledger collapses on its own.", readme)

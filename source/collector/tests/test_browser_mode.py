@@ -425,6 +425,18 @@ class PageContractTests(unittest.TestCase):
         self.assertIn("Sending to Rumble chat needs the SuperBerry desktop app.", self.script)
         self.assertIn("embedded only in the SuperBerry desktop app", self.script)
 
+    def test_packaged_python_drops_a_foreign_home(self):
+        start = self.main.split("function startCollector()", 1)[1].split("function windowIcon()", 1)[0]
+        self.assertIn("if (pythonCommand() === bundledPython())", start)
+        self.assertIn("delete env.PYTHONHOME", start)
+        self.assertIn("delete env.PYTHONPLATLIBDIR", start)
+        self.assertIn("PYTHONPATH: root", start)
+        launcher = (ROOT.parents[0] / "scripts" / "stream-donations").read_text(encoding="utf-8")
+        self.assertEqual(launcher.count("unset PYTHONHOME"), 1)
+        self.assertEqual(launcher.count("unset PYTHONPLATLIBDIR"), 1)
+        self.assertIn('"$ROOT/python/bin/python3")', launcher)
+        self.assertEqual(launcher.count("use_packaged_python "), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

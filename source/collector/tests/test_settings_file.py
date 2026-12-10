@@ -33,6 +33,7 @@ class SettingsFileTests(unittest.TestCase):
             "show_top_donors": True,
             "chat_extra": "café",
             "ledger_page_size": 40,
+            "spell_ignore": "Rumble\nwell-known",
             "goal_tiers": [{"enabled": True, "amount": 25.0, "name": "Bronze", "bonus": ""}],
             "youtube_client_secret": "super-secret-value",
             "youtube_client_id": "client-id-value",

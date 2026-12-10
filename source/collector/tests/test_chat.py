@@ -11,7 +11,7 @@ from streamdonations.kick_public import (
     donations_from_kick_public,
 )
 from streamdonations.rumble import RumbleClient, chat_lines_from_chat_event, donations_from_chat_event
-from streamdonations.transport import Transport
+from streamdonations.transport import HttpResult, Transport
 from streamdonations.youtube_public import (
     PublicChatFollower,
     chat_lines_from_live_chat_actions,
@@ -263,6 +263,45 @@ class ChatFeedTests(unittest.TestCase):
         client._ensure_chat()
         self.assertNotIn("gone soon", [line["text"] for line in feed.since(0, -1, False)["lines"]])
         self.assertIsNone(client._chat_thread)
+
+    def test_window_chat_id_is_what_public_chat_reads(self):
+        store = _Ledger()
+        client = RumbleClient(store, Transport(), chat_feed=ChatFeed())
+        client.adopt_live_chat("222")
+        self.assertEqual(client._live_chat_id("https://rumble.com/c/example"), "222")
+        client._chat_level = "ok"
+        client._chat_thread = threading.current_thread()
+        client._chat_target = "live\nhttps://rumble.com/c/example"
+        client.adopt_live_chat("222")
+        self.assertFalse(client._chat_stop.is_set())
+        client.adopt_live_chat("333")
+        self.assertTrue(client._chat_stop.is_set())
+        self.assertEqual(client._adopted_chat_id, "333")
+        client._release_live_chat("333")
+        self.assertEqual(client._adopted_chat_id, "")
+        client._adopted_chat_id = "333"
+        client._release_live_chat("222")
+        self.assertEqual(client._adopted_chat_id, "333")
+
+    def test_blocked_channel_page_is_not_logged(self):
+        class Blocked:
+            def request(self, _method, _url, **_kwargs):
+                return HttpResult(
+                    403,
+                    {},
+                    b"<!DOCTYPE html><title>Just a moment...</title>",
+                    "https://rumble.com/user/example",
+                )
+
+        store = _Ledger()
+        client = RumbleClient(store, Blocked())
+        self.assertIsNone(client._live_chat_id("https://rumble.com/user/example"))
+        logged = "\n".join(store.logs)
+        self.assertIn("HTTP 403", logged)
+        self.assertNotIn("Just a moment", logged)
+        self.assertNotIn("<!DOCTYPE", logged)
+        self.assertIsNone(client._live_chat_id("https://rumble.com/user/example"))
+        self.assertEqual(len(store.logs), 1)
 
     def test_kick_hello_is_chat_and_not_a_donation(self):
         self.assertEqual(

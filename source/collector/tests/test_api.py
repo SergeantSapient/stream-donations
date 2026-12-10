@@ -1089,7 +1089,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(document["settings"]["ledger_page_size"], 100)
         self.assertEqual(
             list(document["settings"]),
-            ["membership_price", "show_top_donors", "chat_extra", "ledger_page_size"],
+            ["membership_price", "show_top_donors", "chat_extra", "ledger_page_size", "spell_ignore"],
         )
         kept = json.loads(self._request("/api/settings")[2])
         self.assertIs(kept["tiers_enabled"], True)

@@ -582,6 +582,7 @@ function renderKioskBattery(payload) {
 }
 
 function renderStatus(payload) {
+  state.status = payload;
   ["youtube", "rumble", "kick"].forEach((name) => {
     const item = (payload.platforms || {})[name] || {
       state: "unconfigured",
@@ -1176,6 +1177,7 @@ function loadChatDestinations() {
 // Chat commands. The collector reads !total and !top from public chat and
 // answers YouTube and Kick itself. Rumble replies are typed by this window.
 const COMMAND_POLL_MS = 3000;
+const RUMBLE_PAGE_MS = 20000;
 let commandDrainBusy = false;
 
 function rumbleCommandsReady() {
@@ -1284,6 +1286,37 @@ function rumbleSendError(result) {
   return "That Rumble chat could not be opened.";
 }
 
+function rumblePopupQuery(streamId) {
+  const query = [];
+  if (streamId) query.push("stream=" + encodeURIComponent(streamId));
+  if (window.desktop && typeof window.desktop.rumbleReadPage === "function") query.push("via=window");
+  return query.length ? "?" + query.join("&") : "";
+}
+
+function resolveRumblePopup(streamId) {
+  return api("/api/chat/rumble" + rumblePopupQuery(streamId)).then((payload) => {
+    if (payload && payload.url) return payload.url;
+    const page = payload && payload.page;
+    const desktop = window.desktop;
+    if (!page || !desktop || typeof desktop.rumbleReadPage !== "function") {
+      throw new Error("That Rumble chat could not be opened.");
+    }
+    return desktop.rumbleReadPage(page).then((html) => {
+      if (typeof html !== "string" || !html || html === "blocked") {
+        throw new Error("That Rumble chat could not be opened.");
+      }
+      return api("/api/chat/rumble", {
+        method: "POST",
+        body: JSON.stringify({ html: html, stream: streamId || "" }),
+      }).then((parsed) => {
+        const url = parsed && parsed.url;
+        if (!url) throw new Error("That Rumble chat could not be opened.");
+        return url;
+      });
+    });
+  });
+}
+
 function postRumbleChat(message, streamId) {
   if (!rumbleChatAllowed()) {
     return Promise.resolve({ platform: "rumble", ok: false, error: RUMBLE_CHAT_BLOCK });
@@ -1296,14 +1329,7 @@ function postRumbleChat(message, streamId) {
       error: desktop ? "Open SuperBerry to use the Rumble window." : RUMBLE_SEND_NEEDS_DESKTOP,
     });
   }
-  const rumblePath = streamId
-    ? "/api/chat/rumble?stream=" + encodeURIComponent(streamId)
-    : "/api/chat/rumble";
-  return api(rumblePath).then((payload) => {
-    const url = payload && payload.url;
-    if (!url) throw new Error("That Rumble chat could not be opened.");
-    return desktop.rumbleSend(message, url);
-  }).then((result) => {
+  return resolveRumblePopup(streamId).then((url) => desktop.rumbleSend(message, url)).then((result) => {
     if (result === "sent") return { platform: "rumble", ok: true };
     return { platform: "rumble", ok: false, error: rumbleSendError(result) };
   }).catch((error) => ({
@@ -1313,11 +1339,19 @@ function postRumbleChat(message, streamId) {
   }));
 }
 
+function chatAddressPresent(platform, settings) {
+  const saved = settings || {};
+  if (platform === "kick") return Boolean(String(saved.kick_watch || "").trim());
+  const follow = Boolean(saved[platform + "_follow_live"]);
+  const value = follow ? saved[platform + "_channel"] : saved[platform + "_watch"];
+  return Boolean(String(value || "").trim());
+}
+
 function sendChatText(text, options) {
   const fromComposer = Boolean(options && options.fromComposer);
   const composer = (options && options.composer) || $("chat-compose");
-  const platforms = selectedChatPlatforms();
-  if (!platforms.length) {
+  const chosen = selectedChatPlatforms();
+  if (!chosen.length) {
     const note = $("chat-target-note");
     toast((note && note.textContent) || "Choose a chat.", true);
     return Promise.resolve();
@@ -1329,6 +1363,11 @@ function sendChatText(text, options) {
   }
   if (message.length > 2000) {
     toast("That message is too long.", true);
+    return Promise.resolve();
+  }
+  const platforms = chosen.filter((name) => chatAddressPresent(name, state.settings || {}));
+  if (!platforms.length) {
+    toast("There is nowhere to post.", true);
     return Promise.resolve();
   }
   if (chatSendBusy) return Promise.resolve();
@@ -1449,11 +1488,7 @@ function openRumbleChat() {
   }
   const desktop = requireRumbleDesktop();
   if (!desktop) return;
-  api("/api/chat/rumble").then((payload) => {
-    const url = payload && payload.url;
-    if (!url) throw new Error("That Rumble chat could not be opened.");
-    return desktop.rumbleChat(url);
-  }).then((result) => {
+  resolveRumblePopup().then((url) => desktop.rumbleChat(url)).then((result) => {
     if (result === "refused") toast("That Rumble chat could not be opened.", true);
   }).catch((error) => {
     toast((error && error.message) || "That Rumble chat could not be opened.", true);
@@ -4234,10 +4269,16 @@ function mountUtilityChat(platform, partition, url) {
 }
 
 function openUtilityChat(spec, serial) {
-  api(spec.path)
-    .then((result) => {
+  const pending = spec.platform === "rumble"
+    ? resolveRumblePopup()
+    : api(spec.path).then((result) => {
+        const url = result && result.url;
+        if (!url) throw new Error("That chat could not be opened.");
+        return url;
+      });
+  pending
+    .then((url) => {
       if (serial !== utilityChatSerial || !utilityOn()) return;
-      const url = result && result.url;
       if (!url) {
         clearUtilityChat(spec.platform);
         setUtilityChatNote(spec.platform, "That chat could not be opened.");
@@ -4640,6 +4681,7 @@ const AUTOSAVE_FIELDS = [
   { id: "kick-port", key: "kick_webhook_port", kind: "number", form: "kick-form" },
   { id: "kick-public", key: "kick_public_base", kind: "text", form: "kick-form" },
   { id: "ledger-page-size", key: "ledger_page_size", kind: "page-size", form: "settings-form", also: ["ledger-page-custom"] },
+  { id: "spell-ignore", key: "spell_ignore", kind: "raw", form: "settings-form" },
   { id: "membership-price", key: "membership_price", kind: "text", form: "settings-form" },
   { id: "chat-extra", key: "chat_extra", kind: "raw", form: "settings-form" },
   { id: "show-top-donors", key: "show_top_donors", kind: "check", form: "settings-form", saved: (s) => s.show_top_donors !== false },
@@ -4886,6 +4928,8 @@ function applySettingsToForm(settings, options) {
   if (!keep.has("ledger-page-size")) syncLedgerPageSize(settings.ledger_page_size);
   put("show-top-donors", (el) => { el.checked = settings.show_top_donors !== false; });
   put("chat-extra", (el) => { el.value = settings.chat_extra || ""; });
+  put("spell-ignore", (el) => { el.value = settings.spell_ignore || ""; });
+  publishSpellWords(settings.spell_ignore || "");
   AUTOSAVE_FIELDS.forEach((field) => {
     if (!keep.has(field.id)) markFieldInvalid(field, false);
   });
@@ -4939,9 +4983,59 @@ function showOpenUrl(input, url, opened) {
   toast(opened ? "Browser opened for sign-in." : "Sign-in URL is in the field below.");
 }
 
+function spellIgnoreWords(text) {
+  const seen = new Set();
+  const words = [];
+  String(text || "").split("\n").forEach((line) => {
+    const word = line.trim();
+    const key = word.toLowerCase();
+    if (!word || seen.has(key)) return;
+    seen.add(key);
+    words.push(word);
+  });
+  return words;
+}
+
+function publishSpellWords(text) {
+  const desktop = window.desktop;
+  if (!desktop || typeof desktop.spellWords !== "function") return;
+  Promise.resolve(desktop.spellWords(spellIgnoreWords(text))).catch(() => {});
+}
+
+function addSpellIgnore(word) {
+  const clean = String(word || "").trim();
+  if (!clean || /\s/.test(clean)) return;
+  const box = $("spell-ignore");
+  const current = box ? box.value : ((state.settings && state.settings.spell_ignore) || "");
+  const words = spellIgnoreWords(current);
+  if (words.some((item) => item.toLowerCase() === clean.toLowerCase())) {
+    publishSpellWords(words.join("\n"));
+    return;
+  }
+  const next = words.concat(clean).join("\n");
+  api("/api/settings", {
+    method: "PUT",
+    body: JSON.stringify({ spell_ignore: next }),
+  }).then((settings) => {
+    applySettingsToForm(settings);
+  }).catch((error) => {
+    toast((error && error.message) || "That word was not saved.", true);
+  });
+}
+
+let spellIgnoreBound = false;
+
+function bindSpellIgnore() {
+  const desktop = window.desktop;
+  if (!desktop || spellIgnoreBound || typeof desktop.onSpellIgnore !== "function") return;
+  spellIgnoreBound = true;
+  desktop.onSpellIgnore((added) => addSpellIgnore(added));
+}
+
 function bind() {
   renderTierFields([]);
   bindAutosave();
+  bindSpellIgnore();
   $("fx-refresh").addEventListener("click", () => {
     $("fx-refresh").disabled = true;
     api("/api/rates/refresh", { method: "POST" })
@@ -5894,6 +5988,36 @@ function quitFromBrowser() {
     .catch((error) => toast(error.message || "SuperBerry could not quit.", true));
 }
 
+let rumbleCollectionRead = null;
+
+function refreshRumbleCollectionPage() {
+  // Follow live still needs a channel page Cloudflare will not give the collector.
+  // The same short-lived Rumble window that opens chat reads it, and the first
+  // chat event after that is the history already on screen.
+  const desktop = window.desktop;
+  if (!desktop || typeof desktop.rumbleReadPage !== "function") return;
+  if (rumbleCollectionRead) return;
+  const follow = $("rumble-follow-live");
+  const channel = $("rumble-channel");
+  if (!follow || !follow.checked || !channel || !String(channel.value || "").trim()) return;
+  const streams = state.stream && state.stream.streams;
+  const active = streams && (streams.tabs || []).find((tab) => tab.id === streams.active_id);
+  if (active && active.paused) return;
+  const rumble = state.status && state.status.platforms && state.status.platforms.rumble;
+  const detail = (rumble && rumble.detail) || "";
+  if (
+    rumble
+    && rumble.state === "ok"
+    && detail.indexOf("Public chat") !== -1
+    && detail.indexOf("is connected") !== -1
+  ) {
+    return;
+  }
+  rumbleCollectionRead = resolveRumblePopup().then(() => {}, () => {}).then(() => {
+    rumbleCollectionRead = null;
+  });
+}
+
 // Browser mode only. The desktop app keeps its own window, menu, and notifications.
 function setupBrowserMode(meta) {
   if (!browserMode()) return;
@@ -5924,6 +6048,7 @@ async function boot() {
   bind();
   setupBrowserMode(state.meta);
   await refresh();
+  refreshRumbleCollectionPage();
   setInterval(() => {
     if (!document.hidden) {
       refresh().catch(() => {});
@@ -5931,6 +6056,7 @@ async function boot() {
   }, 5000);
   // Not tied to a visible window: a minimized desktop window still answers on Rumble.
   setInterval(drainCommandReplies, COMMAND_POLL_MS);
+  setInterval(refreshRumbleCollectionPage, RUMBLE_PAGE_MS);
   ["youtube", "rumble", "kick"].forEach((platform) => {
     const box = $(platform + "-chat-commands");
     if (box) box.addEventListener("change", renderCommandNotes);
